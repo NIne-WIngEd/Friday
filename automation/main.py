@@ -13,7 +13,7 @@ def main():
     computer = Computer()
     model = Model()
 
-    goal = input("What would you like Friday to do?\n> ")
+    goal = input("Open word and write me a paragraph on How AI is good.\n> ")
 
     while True:
         # Take the latest screenshot
