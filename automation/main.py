@@ -1,59 +1,42 @@
-"""
-main.py
+from __future__ import annotations
 
-Friday's main loop.
-"""
+import sys
 
-from computer import Computer
-from model import Model
-from prompt import SYSTEM_PROMPT
+from agent import AgentError, ComputerAgent, StepLimitError
 
 
-def main():
-    computer = Computer()
-    model = Model()
+def main() -> int:
+    """Start the computer-use agent."""
 
-    goal = input("Open word and write me a paragraph on How AI is good.\n> ")
+    task = " ".join(sys.argv[1:]).strip()
 
-    while True:
-        # Take the latest screenshot
-        screenshot = computer.take_screenshot()
+    if not task:
+        task = input("What should Friday do? ").strip()
 
-        # Build the user prompt
-        user_prompt = f"""
-Current Goal:
-{goal}
+    if not task:
+        print("A task is required.")
+        return 1
 
-This is the latest screenshot of the computer.
+    agent = ComputerAgent()
 
-Figure out the next step.
+    try:
+        result = agent.run(task)
 
-If the task is complete, simply output:
+    except StepLimitError as error:
+        print(f"Agent stopped: {error}")
+        return 2
 
-TASK_COMPLETE
+    except AgentError as error:
+        print(f"Agent failed: {error}")
+        return 1
 
-Otherwise, output ONLY executable Python code.
-"""
+    except KeyboardInterrupt:
+        print("\nAgent stopped by user.")
+        return 130
 
-        # Ask Gemini what to do next
-        response = model.send(
-            SYSTEM_PROMPT,
-            user_prompt,
-            screenshot,
-        )
-
-        # Stop if the task is finished
-        if response.strip() == "TASK_COMPLETE":
-            print("Task completed.")
-            break
-
-        # Execute the generated Python
-        result = computer.execute(response)
-
-        # Optional: print any errors for debugging
-        if result["stderr"]:
-            print(result["stderr"])
+    print(f"Task completed: {result}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

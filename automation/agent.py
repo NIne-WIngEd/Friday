@@ -1,181 +1,108 @@
 from __future__ import annotations
 
-from enum import Enum
-from typing import Annotated, Literal, Union
+from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
-
-
-class ActionType(str, Enum):
-    """Actions the model is allowed to request."""
-
-    CLICK = "click"
-    DOUBLE_CLICK = "double_click"
-    RIGHT_CLICK = "right_click"
-    MOVE = "move"
-    TYPE = "type"
-    PRESS = "press"
-    HOTKEY = "hotkey"
-    SCROLL = "scroll"
-    WAIT = "wait"
-    FINISH = "finish"
-    FAIL = "fail"
+from actions import FailAction, FinishAction
+from computer import Computer, ComputerError
+from model import LocalModel, ModelError
 
 
-class BaseAction(BaseModel):
-    """Shared validation for every model action."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    action: ActionType
-    reason: str = Field(
-        min_length=1,
-        max_length=300,
-        description="Short explanation of why this action is needed.",
-    )
+class AgentError(Exception):
+    """Base error for agent failures."""
 
 
-class CoordinateAction(BaseAction):
-    """Base class for actions that target a screen coordinate."""
-
-    x: int = Field(ge=0)
-    y: int = Field(ge=0)
+class StepLimitError(AgentError):
+    """Raised when the agent reaches its maximum step count."""
 
 
-class ClickAction(CoordinateAction):
-    action: Literal[ActionType.CLICK] = ActionType.CLICK
+class ComputerAgent:
+    """Coordinates the model and computer-control loop."""
 
+    def __init__(
+        self,
+        model: LocalModel | None = None,
+        computer: Computer | None = None,
+        max_steps: int = 50,
+    ) -> None:
+        if max_steps < 1:
+            raise ValueError("max_steps must be at least 1.")
 
-class DoubleClickAction(CoordinateAction):
-    action: Literal[ActionType.DOUBLE_CLICK] = ActionType.DOUBLE_CLICK
+        self.model = model or LocalModel()
+        self.computer = computer or Computer()
+        self.max_steps = max_steps
 
+    def run(self, task: str) -> str:
+        """Run the agent until the task succeeds, fails, or times out."""
 
-class RightClickAction(CoordinateAction):
-    action: Literal[ActionType.RIGHT_CLICK] = ActionType.RIGHT_CLICK
+        cleaned_task = task.strip()
 
+        if not cleaned_task:
+            raise ValueError("Task cannot be empty.")
 
-class MoveAction(CoordinateAction):
-    action: Literal[ActionType.MOVE] = ActionType.MOVE
-    duration: float = Field(
-        default=0.2,
-        ge=0,
-        le=2,
-        description="Seconds used to move the cursor.",
-    )
+        action_history: list[dict[str, Any]] = []
 
+        for step_number in range(1, self.max_steps + 1):
+            screenshot_path = self._capture_step_screenshot(step_number)
+            screen_width, screen_height = self.computer.screen_size()
 
-class TypeAction(BaseAction):
-    action: Literal[ActionType.TYPE] = ActionType.TYPE
-    text: str = Field(
-        min_length=1,
-        max_length=5000,
-        description="Text to type into the focused application.",
-    )
-    interval: float = Field(
-        default=0.01,
-        ge=0,
-        le=0.25,
-        description="Delay between keystrokes.",
-    )
+            try:
+                action = self.model.generate_action(
+                    task=cleaned_task,
+                    screenshot_path=screenshot_path,
+                    screen_width=screen_width,
+                    screen_height=screen_height,
+                    action_history=action_history,
+                )
+            except ModelError as error:
+                raise AgentError(
+                    f"Model failed during step {step_number}: {error}"
+                ) from error
 
+            action_record = action.model_dump(mode="json")
+            action_record["step"] = step_number
+            action_history.append(action_record)
 
-class PressAction(BaseAction):
-    action: Literal[ActionType.PRESS] = ActionType.PRESS
-    key: str = Field(
-        min_length=1,
-        max_length=30,
-        description="One keyboard key, such as enter, tab, or esc.",
-    )
-    presses: int = Field(default=1, ge=1, le=20)
-    interval: float = Field(default=0.05, ge=0, le=1)
+            print(
+                f"[Step {step_number}] "
+                f"{action.action.value}: {action.reason}"
+            )
 
+            if isinstance(action, FinishAction):
+                return action.summary
 
-class HotkeyAction(BaseAction):
-    action: Literal[ActionType.HOTKEY] = ActionType.HOTKEY
-    keys: list[str] = Field(
-        min_length=2,
-        max_length=5,
-        description="Keys pressed together, such as ['ctrl', 'l'].",
-    )
+            if isinstance(action, FailAction):
+                raise AgentError(action.error)
 
+            try:
+                self.computer.execute(action)
+            except ComputerError as error:
+                raise AgentError(
+                    f"Computer action failed during step {step_number}: {error}"
+                ) from error
 
-class ScrollAction(BaseAction):
-    action: Literal[ActionType.SCROLL] = ActionType.SCROLL
-    amount: int = Field(
-        ge=-20,
-        le=20,
-        description="Positive scrolls up and negative scrolls down.",
-    )
-    x: int | None = Field(
-        default=None,
-        ge=0,
-        description="Optional horizontal position before scrolling.",
-    )
-    y: int | None = Field(
-        default=None,
-        ge=0,
-        description="Optional vertical position before scrolling.",
-    )
+            except Exception as error:
+                raise AgentError(
+                    f"Unexpected execution error during step {step_number}: "
+                    f"{error}"
+                ) from error
 
+        raise StepLimitError(
+            f"The task did not finish within {self.max_steps} steps."
+        )
 
-class WaitAction(BaseAction):
-    action: Literal[ActionType.WAIT] = ActionType.WAIT
-    seconds: float = Field(
-        ge=0.1,
-        le=10,
-        description="How long to wait for the interface to update.",
-    )
+    def _capture_step_screenshot(self, step_number: int) -> Path:
+        """Capture the screen before requesting the next action."""
 
+        filename = f"step_{step_number:03d}.png"
 
-class FinishAction(BaseAction):
-    action: Literal[ActionType.FINISH] = ActionType.FINISH
-    summary: str = Field(
-        min_length=1,
-        max_length=500,
-        description="What was completed.",
-    )
+        try:
+            _, screenshot_path = self.computer.take_screenshot(
+                filename=filename
+            )
+        except Exception as error:
+            raise AgentError(
+                f"Could not capture screenshot for step {step_number}: {error}"
+            ) from error
 
-
-class FailAction(BaseAction):
-    action: Literal[ActionType.FAIL] = ActionType.FAIL
-    error: str = Field(
-        min_length=1,
-        max_length=500,
-        description="Why the task cannot continue.",
-    )
-
-
-# The action field tells Pydantic which schema to use.
-ComputerAction = Annotated[
-    Union[
-        ClickAction,
-        DoubleClickAction,
-        RightClickAction,
-        MoveAction,
-        TypeAction,
-        PressAction,
-        HotkeyAction,
-        ScrollAction,
-        WaitAction,
-        FinishAction,
-        FailAction,
-    ],
-    Field(discriminator="action"),
-]
-
-ACTION_ADAPTER = TypeAdapter(ComputerAction)
-
-
-def parse_action(data: str | bytes | dict) -> ComputerAction:
-    """Validate a model response and return a typed action."""
-
-    if isinstance(data, dict):
-        return ACTION_ADAPTER.validate_python(data)
-
-    return ACTION_ADAPTER.validate_json(data)
-
-
-def action_json_schema() -> dict:
-    """Return the schema sent to the local model."""
-
-    return ACTION_ADAPTER.json_schema()
+        return screenshot_path
